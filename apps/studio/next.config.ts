@@ -21,6 +21,11 @@ const securityHeaders = [
 
 const nextConfig: NextConfig = {
   transpilePackages: ["@jvb/db", "@jvb/ui"],
+  // Loaded by Node at run time, not bundled: exceljs's unzipper (0.12, an
+  // override, docs/ops/dependency-overrides.md) requires the AWS S3 client
+  // inside a function used only to read archives from S3, which the bundler
+  // would otherwise try to resolve. The studio only writes workbooks.
+  serverExternalPackages: ["exceljs"],
   // The PDF exports embed the Noto fonts of @jvb/documents (macrons and
   // Japanese; packages/documents/src/fonts.ts). They are read from disk by a
   // path worked out at run time, which file tracing cannot follow, so name

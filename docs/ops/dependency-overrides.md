@@ -5,7 +5,8 @@ a package we depend on still asks for a vulnerable version of something it
 uses, and no release of that package fixes it, the root `package.json` forces
 the fixed version under `pnpm.overrides`. JSON has no comments, so each entry
 is explained here. Written 6 November 2026, when `pnpm audit` went from 94
-advisories to none.
+advisories to none; revised 21 December 2026 (44 new advisories to none, and
+ten entries removed that the parents no longer need).
 
 Rules for an override: the narrowest selector that works (a parent, `a>b`, or
 the vulnerable range only, `b@<x.y.z`); the same major unless every release
@@ -16,21 +17,13 @@ clean.
 
 | Override | Why | Remove when |
 |---|---|---|
-| `@module-federation/dts-plugin>undici` → `^7.30.1` | The Sanity CLI's workbench (`@sanity/workbench-cli` → `@module-federation/vite` → `dts-plugin` 2.9.2) pins undici 7.29.1 exactly: 8 undici advisories below 7.30.1. Same major. | `@module-federation/dts-plugin` stops pinning undici below 7.30.1 |
 | `@oclif/core>minimatch` → `^11.0.5` | GHSA-g3hv-75wg-m249 covers every minimatch 10.x; even the newest `@oclif/core` (the Sanity CLI's command framework) asks for ^10.2.5. It only calls `minimatch(name, pattern)`, which 11 still exports. Crosses a major because all of 10.x is affected. minimatch 11 also brings a fixed brace-expansion 5.x. | `@oclif/core` accepts minimatch 11 |
 | `@vercel/frameworks>js-yaml` → `^3.15.2` | `@sanity/cli` 8.27 pins `@vercel/frameworks` 3.29.0, which pins js-yaml 3.13.1 exactly (five js-yaml 3.x advisories). Stays on 3.x, which keeps the `safeLoad()` it calls. | `@vercel/frameworks` (via `@sanity/cli`) moves off 3.13.1 |
 | `@vercel/frameworks>smol-toml` → `^1.9.1` | The same parent pins smol-toml 1.5.2 exactly (three advisories, fixed in 1.9.0). Same major. | as above |
-| `brace-expansion@<1.1.21` → `^1.1.21` | Shared transitive package: minimatch 3 under glob 7 (exceljs → archiver-utils, and rimraf 2): five advisories, fixed in 1.1.21. One override per major. | every parent resolves to a fixed 1.x by itself |
-| `brace-expansion@>=2.0.0 <2.1.7` → `^2.1.7` | The same five advisories in 2.x: minimatch 5 under filelist (jake, in the Sanity CLI) and readdir-glob (exceljs → archiver 5). The 5.x copy that minimatch 11 uses is already fixed, so it needs no override. | as above, for 2.x |
-| `browserslist@>=4.0.0 <4.28.7` → `^4.28.7` | Two advisories in 4.28.6; its parents (`@babel/helper-compilation-targets`, `core-js-compat`, `update-browserslist-db`) accept ^4.24, so only an override moves it. Also brings a fixed `baseline-browser-mapping`. | parents require ≥4.28.7 (they may never; harmless to keep) |
-| `dompurify@>=3.0.0 <3.4.17` → `^3.4.17` | Sanity 6.22 → isomorphic-dompurify 2.36 asks for ^3.3.1, and pnpm would reuse a vulnerable 3.4.12 (one critical advisory). Only vulnerable 3.x copies are rewritten. | harmless to keep; remove if isomorphic-dompurify requires ≥3.4.17 |
 | `exceljs>uuid` → `^11.1.1` | exceljs 4.4.0 (latest) asks for uuid ^8.3.0; GHSA-w5hq-g745-h8pq has no 8.x fix. exceljs only does `require('uuid').v4`, which uuid 11's CommonJS build still exports (checked: writing and re-reading an .xlsx with a data-bar format, the code path that calls it). | exceljs moves to uuid ≥11.1.1 |
-| `nanoid@>=3.0.0 <3.3.18` → `^3.3.18` | GHSA-2v37-7h3g-55p8; Sanity packages accept 3.3.16. nanoid 5.x is untouched. | harmless to keep |
+| `archiver-utils>glob` → `^14.0.6` | exceljs 4.4.0 (latest) uses archiver 5, whose archiver-utils asks for glob 7; GHSA-c6wh-w8c3-cv3g (absolute `ignore` patterns) covers every glob up to 14.0.5, with no 7.x fix. archiver-utils only calls `glob.sync(pattern, options)` in `file.expand`, which glob 14 still exports, and exceljs never calls it (it zips from streams). Checked: archiver-utils loads and `file.expand` works. Crosses a major because no older major is fixed. | archiver-utils (via exceljs → archiver) moves to a fixed glob |
+| `exceljs>unzipper` → `^0.12.5` | exceljs 4.4.0 (latest) asks for unzipper ^0.10.11; GHSA-2756-j7rr-9464 (Zip Slip via sibling-prefix paths) is fixed only in 0.12.5. exceljs uses unzipper only to read a workbook (`xlsx.load`, the streaming reader), which the studio never does: it only writes. Checked: writing a workbook and reading it back, plain and streamed, with a data-bar format. unzipper 0.12 requires the AWS S3 client inside its S3 reader, so the studio loads exceljs unbundled (`serverExternalPackages` in `apps/studio/next.config.ts`); the export routes' file traces include it. | exceljs moves to unzipper ≥0.12.5 |
 | `next>postcss` → `^8.5.32` | Next 15.5.29 (the last 15.x) pins postcss 8.4.31 exactly: four advisories. Same major as the apps' own postcss, so the tree holds one postcss. | the site moves to a Next release that drops the pin (Next 16) |
-| `react-email>glob` → `^14.0.2` | `react-email` 6 (the email templates in `packages/emails`) brings glob ^13; GHSA-3g3m-2fjr-6pw4 covers glob 9.0.0 to 14.0.1, so 14.0.2 is the only fix. Only react-email's command-line tool, which nothing here runs, loads glob. | react-email requires glob ≥14.0.2 |
-| `sharp@<0.35.5` → `^0.35.5` | sharp below 0.35.5 has advisories in its image library (libvips, librsvg). Next 15.5.29 keeps sharp as an optional dependency (^0.34.3 or ^0.35.5) and would otherwise keep a 0.34.x copy. | harmless to keep |
-| `source-map-js@>=1.0.0 <1.2.2` → `^1.2.2` | GHSA-68fv-2mgg-jv7q; `@tailwindcss/node` (latest) and css-tree accept 1.2.1. Same major. | harmless to keep |
-| `tar@>=7.0.0 <7.5.21` → `^7.5.21` | `@sanity/cli` 8.27 asks for tar ^7.5.18 and pnpm would reuse a vulnerable 7.5.20. Only vulnerable 7.x copies are rewritten. | harmless to keep |
 
 ## The image worker's own lockfile
 
@@ -43,8 +36,8 @@ the worker's `package.json`, run `pnpm install --ignore-workspace
 --lockfile-only` in `infra/image-worker` and commit the lockfile. Should the
 worker ever need an override, it goes under `pnpm.overrides` in the worker's
 own `package.json` (pnpm ignores it inside the workspace and applies it to
-the standalone install), with a row here. None is needed today (November
-2026: 96 packages, no advisories).
+the standalone install), with a row here. None is needed today (December
+2026: no advisories).
 
 ## The upgrade of 6 November 2026, in short
 
@@ -68,3 +61,18 @@ the standalone install), with a row here. None is needed today (November
 - **sanitize-html** 2.18.1, **resend** 6 with `@react-email/render` 2, and
   `packages/emails` on `react-email` 6 (the component packages it replaces
   are deprecated).
+
+## The update of 21 December 2026, in short
+
+- 44 advisories published since November (1 critical: the Vite dev server
+  under the Sanity CLI; the rest mostly in the Sanity CLI's tar, minimatch,
+  css-what and dompurify, react-email's preview server and exceljs).
+- Within the ranges already declared: **Next.js** 15.5.29 → 15.5.31 (all
+  three apps), **Sanity Studio** 6.22 → 6.28.2 (brings a fixed Vite, tar 8,
+  dompurify and minimatch), **react-email** 6.11.21 with its socket.io,
+  engine.io and ws refreshed, **sharp** 0.35.6 in the studio (the image
+  worker's own lockfile already audits clean and is unchanged).
+- Two new overrides for exceljs, which has no newer release (`exceljs>unzipper`,
+  `archiver-utils>glob`), and ten removed that the updated parents no longer
+  need (each removal checked on its own and all together: still no
+  advisories).
