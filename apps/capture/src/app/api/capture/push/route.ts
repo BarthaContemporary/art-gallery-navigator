@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getSupabase, createServiceClient, requireCapture } from "@/lib/supabase";
+import { getSupabase, createServiceClient, hasRole, requireCapture } from "@/lib/supabase";
 import { pushBatch } from "@/lib/push";
 
 export const runtime = "nodejs";
@@ -33,6 +33,8 @@ export async function POST(req: Request) {
       db,
       batchId,
       userId: gate.session.user.id,
+      // Only how much the result says about a record the push did not insert.
+      callerIsAdmin: hasRole(gate.session.roles, "admin"),
     });
     if (!out.found) return NextResponse.json({ error: "Batch not found" }, { status: 404 });
     return NextResponse.json({ results: out.results, closed: out.closed });

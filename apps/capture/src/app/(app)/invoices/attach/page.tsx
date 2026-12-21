@@ -54,7 +54,7 @@ export default async function AttachInvoicesPage() {
   const pageIds = [...new Set(pending.map((p) => p.pageId))];
   const [{ data: invoices }, { data: pieces }, { data: pages }] = await Promise.all([
     invoiceIds.length
-      ? supabase.from("capture_invoices").select("id, vendor, reference, invoice_date, total, currency, updated_at").in("id", invoiceIds)
+      ? supabase.from("capture_invoices").select("id, vendor, reference, invoice_date, total, currency").in("id", invoiceIds)
       : Promise.resolve({ data: [] }),
     pieceIds.length
       ? supabase.from("vw_pieces_list").select("id, stock_number, title").in("id", pieceIds)
@@ -64,7 +64,7 @@ export default async function AttachInvoicesPage() {
       : Promise.resolve({ data: [] }),
   ]);
   const invoiceBy = new Map(
-    ((invoices ?? []) as { id: string; vendor: string | null; reference: string | null; invoice_date: string | null; total: number | null; currency: string | null; updated_at: string }[]).map((i) => [i.id, i]),
+    ((invoices ?? []) as { id: string; vendor: string | null; reference: string | null; invoice_date: string | null; total: number | null; currency: string | null }[]).map((i) => [i.id, i]),
   );
   const pieceBy = new Map(((pieces ?? []) as { id: string; stock_number: string | null; title: string | null }[]).map((p) => [p.id, p]));
   const pageBy = new Map(
@@ -86,10 +86,6 @@ export default async function AttachInvoicesPage() {
         invoiceId: p.invoiceId,
         pieceId: p.pieceId,
         pageId: p.pageId,
-        invoiceUpdatedAt: inv?.updated_at ?? "",
-        // The file as shown, which the attach checks is still the one.
-        pagePath: page ? (page.squared_path ?? page.storage_path ?? "") : "",
-        figures: p.figures,
         invoice:
           [inv?.vendor || inv?.reference || "Invoice", inv?.invoice_date, inv?.total != null ? `${inv?.currency ?? ""} ${inv?.total}`.trim() : null]
             .filter(Boolean)
@@ -105,8 +101,8 @@ export default async function AttachInvoicesPage() {
       {header}
       <p className="mt-1 text-[13px] text-ink-muted">
         Captured invoices linked to a record that already existed. Check that each invoice belongs to the record
-        before attaching it: its first page becomes a purchase-invoice document, and, unless the work has several
-        invoices, its date and cost fill in where the record has none.
+        before attaching it: its first page goes on the record as a purchase-invoice document. Enter the purchase
+        date and cost in the studio from that document.
       </p>
       <AttachInvoiceList items={items} />
     </div>

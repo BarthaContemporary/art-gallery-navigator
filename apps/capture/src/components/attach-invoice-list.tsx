@@ -7,12 +7,8 @@ import { jsonBody, messageOf, requestJson } from "@/lib/request";
 export type AttachItem = {
   invoiceId: string;
   pieceId: string;
-  /** What Attach checks is still as shown: the first page, the invoice's last change, the page's file. */
+  /** The first page shown, which Attach checks is still the one it files. */
   pageId: string;
-  invoiceUpdatedAt: string;
-  pagePath: string;
-  /** Whether attaching also fills the purchase date and cost (one invoice for the work). */
-  figures: boolean;
   /** Vendor or reference, date and total, as one line. */
   invoice: string;
   /** Stock number and title of the record it was linked to. */
@@ -39,8 +35,6 @@ export function AttachInvoiceList({ items }: { items: AttachItem[] }) {
           invoiceId: item.invoiceId,
           pieceId: item.pieceId,
           pageId: item.pageId,
-          invoiceUpdatedAt: item.invoiceUpdatedAt,
-          pagePath: item.pagePath,
         }),
       );
       router.refresh();
@@ -73,11 +67,6 @@ export function AttachInvoiceList({ items }: { items: AttachItem[] }) {
                 <div className="min-w-0 text-[13px]">
                   <p className="font-semibold text-ink-strong">{item.invoice}</p>
                   <p className="mt-1 text-ink-muted">for {item.record}</p>
-                  {!item.figures ? (
-                    <p className="mt-1 text-[12px] text-ink-soft">
-                      One of several invoices for this work: the document only, figures left for the studio.
-                    </p>
-                  ) : null}
                 </div>
               </div>
               <div className="mt-3 flex gap-2">

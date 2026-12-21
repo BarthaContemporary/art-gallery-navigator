@@ -36,6 +36,7 @@ type PushResult = {
   incomplete?: boolean;
   busy?: boolean;
   skipped?: boolean;
+  continuedRecord?: boolean;
   adminToFinish?: boolean;
   purchaseDateMissing?: boolean;
   error?: string;
@@ -48,6 +49,7 @@ type Done = {
   skipped: number;
   forAdmin: string[];
   noDate: string[];
+  continued: string[];
 };
 
 const isEmpty = (w: ReviewWork) => w.photos.length === 0 && Object.values(w.fields).every((v) => !v.trim());
@@ -125,6 +127,10 @@ export function ReviewBatch({ batchId, initialWorks }: { batchId: string; initia
         skipped: list.filter((r) => r.skipped).length,
         forAdmin: list.filter((r) => r.adminToFinish && r.stockNumber).map((r) => r.stockNumber!),
         noDate: list.filter((r) => r.purchaseDateMissing && r.stockNumber).map((r) => r.stockNumber!),
+        // A staff push is told only that the record already existed.
+        continued: list
+          .filter((r) => r.continuedRecord && !r.adminToFinish && !r.purchaseDateMissing && r.stockNumber && !r.incomplete && !r.error)
+          .map((r) => r.stockNumber!),
       });
     } catch (e) {
       // The push may have done part of its work: show the batch as it now is.
@@ -185,6 +191,12 @@ export function ReviewBatch({ batchId, initialWorks }: { batchId: string; initia
           <p className="mt-2 text-[12px] text-ink-muted">
             {done.noDate.join(", ")} already existed and {done.noDate.length === 1 ? "has" : "have"} no purchase date: set
             it in the studio.
+          </p>
+        ) : null}
+        {done.continued.length ? (
+          <p className="mt-2 text-[12px] text-ink-muted">
+            {done.continued.join(", ")} continued on a record that already existed. If its purchase invoice or figures
+            did not go on before, an admin adds them (Invoices to attach on the home screen).
           </p>
         ) : null}
         <div className="mt-6 flex flex-col gap-2">

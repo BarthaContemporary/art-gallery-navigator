@@ -93,8 +93,10 @@ a Next.js 15 studio app + public website on a self-hosted Supabase backend.
   service role only on a record the same push inserted, whoever pushes
   (`apps/capture/src/lib/push.ts`, point 5): ids read from capture rows or a
   request are staff-writable and never name the record to fill. Anything
-  else waits under "Invoices to attach" (`pendingInvoiceAttachments`) for an
-  admin to confirm, or is attached by an admin's own link save.
+  else waits under "Invoices to attach" (`pendingInvoiceAttachments`), where
+  an admin's confirmation files the page as a purchase-invoice document and
+  writes no figures (only `doc_type = 'purchase_invoice'` rows count as
+  attached or are reused), or is attached by an admin's own link save.
 - A storage path read from a database row is never handed to a service-role
   storage call unchecked: use `safeStoragePath` (`@jvb/db/storage-path`) or the
   per-column helpers in `apps/studio/src/lib/storage-paths.ts`. Migration 0090's

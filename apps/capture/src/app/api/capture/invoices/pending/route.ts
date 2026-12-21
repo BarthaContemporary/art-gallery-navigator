@@ -15,8 +15,10 @@ const id = (v: unknown): string | null => (typeof v === "string" && ID.test(v) ?
  * Invoices to attach (lib/push.ts pendingInvoiceAttachments): an admin
  * confirms one captured invoice for one stock record, or dismisses it.
  *
- *   { action: "attach", invoiceId, pieceId, pageId, invoiceUpdatedAt, pagePath }
- *       the invoice goes on the record, if it is still as the page showed it
+ *   { action: "attach", invoiceId, pieceId, pageId }
+ *       the first page the admin was shown goes on the record as a
+ *       purchase-invoice document; no figures (the admin enters those in
+ *       the studio)
  *   { action: "dismiss", invoiceId, pieceId }
  *       every link that puts this invoice beside this record is removed
  *
@@ -36,8 +38,6 @@ export async function POST(req: Request) {
     invoiceId?: unknown;
     pieceId?: unknown;
     pageId?: unknown;
-    invoiceUpdatedAt?: unknown;
-    pagePath?: unknown;
   };
   const invoiceId = id(body.invoiceId);
   const pieceId = id(body.pieceId);
@@ -45,14 +45,10 @@ export async function POST(req: Request) {
 
   if (body.action === "attach") {
     const pageId = id(body.pageId);
-    const invoiceUpdatedAt = typeof body.invoiceUpdatedAt === "string" ? body.invoiceUpdatedAt : null;
-    const pagePath = typeof body.pagePath === "string" ? body.pagePath : null;
-    if (!pageId || !invoiceUpdatedAt || !pagePath) {
-      return NextResponse.json({ error: "Reload the page and try again." }, { status: 400 });
-    }
+    if (!pageId) return NextResponse.json({ error: "Reload the page and try again." }, { status: 400 });
     let outcome: Awaited<ReturnType<typeof attachPendingInvoice>>;
     try {
-      outcome = await attachPendingInvoice(createServiceClient(), { invoiceId, pieceId, pageId, invoiceUpdatedAt, pagePath });
+      outcome = await attachPendingInvoice(createServiceClient(), { invoiceId, pieceId, pageId });
     } catch (e) {
       return NextResponse.json({ error: e instanceof Error ? e.message : "Could not attach the invoice" }, { status: 500 });
     }
@@ -61,7 +57,7 @@ export async function POST(req: Request) {
     }
     if (outcome === "changed") {
       return NextResponse.json(
-        { error: "This invoice was changed after the page was loaded. Reload the page and check it again." },
+        { error: "This invoice's pages changed after the page was loaded. Reload the page and check it again." },
         { status: 409 },
       );
     }
