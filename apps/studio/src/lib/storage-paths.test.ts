@@ -109,6 +109,35 @@ test("a queued removal is checked with its bucket's own rule", () => {
   assert.equal(queuedRemovalPath("piece-documents", 42), null);
 });
 
+test("a queued removal with a legacy file name is removed, not refused and re-queued for ever", () => {
+  // Imported before the strict shapes: spaces, brackets, accents.
+  for (const [bucket, p] of [
+    ["piece-documents", `${piece}/Invoice 2019 (copy).pdf`],
+    ["piece-documents", `shipments/${shipment}/Export licence – Tōkyō.PDF`],
+    ["piece-documents", `documents/AML check.docx`],
+    ["piece-documents", `_diagnostics/conn-${doc}.bin`],
+    ["piece-originals", `${piece}/IMG 0042.JPG`],
+    ["maker-portraits", `${maker}/portrait old.jpg`],
+  ] as const) {
+    assert.equal(queuedRemovalPath(bucket, p), p, p);
+  }
+  // Still refused: a climb, an encoded one, a backslash, an empty segment, a
+  // control character, a folder of another shape, a deeper path.
+  for (const [bucket, p] of [
+    ["piece-documents", `${piece}/../${piece}/x.pdf`],
+    ["piece-documents", `${piece}/%2e%2e/x.pdf`],
+    ["piece-documents", `${piece}\\x.pdf`],
+    ["piece-documents", `${piece}//x.pdf`],
+    ["piece-documents", `${piece}/x\n.pdf`],
+    ["piece-documents", `/${piece}/x.pdf`],
+    ["piece-documents", `_diagnostics/other.bin`],
+    ["piece-originals", `${piece}/sub/x.jpg`],
+    ["piece-originals", `Legacy Folder/x.jpg`],
+  ] as const) {
+    assert.equal(queuedRemovalPath(bucket, p), null, p);
+  }
+});
+
 test("the sweep removes checked keys by bucket and refuses the rest", () => {
   const plan = planStorageRemovals([
     { bucket: "piece-originals", path: `${piece}/${doc}.jpg` },

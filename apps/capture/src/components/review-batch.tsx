@@ -174,7 +174,8 @@ export function ReviewBatch({ batchId, initialWorks }: { batchId: string; initia
         ) : null}
         {done.forAdmin.length ? (
           <p className="mt-2 text-[12px] text-ink-muted">
-            The purchase invoice and figures for {done.forAdmin.join(", ")} are for an admin to add in the studio.
+            {done.forAdmin.join(", ")} already existed: the linked purchase invoice waits for an admin under Invoices to
+            attach on the home screen.
           </p>
         ) : null}
         <div className="mt-6 flex flex-col gap-2">

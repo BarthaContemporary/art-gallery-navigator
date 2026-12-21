@@ -1,6 +1,6 @@
 import Link from "next/link";
-import { getSupabase } from "@/lib/supabase";
-import { WAITING_WORKS_SELECT, waitingWorks } from "@/lib/push";
+import { getSession, getSupabase, hasRole } from "@/lib/supabase";
+import { pendingInvoiceAttachments, WAITING_WORKS_SELECT, waitingWorks } from "@/lib/push";
 import { PasskeyManager } from "@/components/passkey-manager";
 import { IconArtwork, IconReceipt, IconPush, IconUser, type IconProps } from "@/components/icons";
 
@@ -48,6 +48,17 @@ export default async function Home() {
     .eq("status", "draft");
   const draftBatches = (draftRows ?? []).filter((b) => waitingWorks(b.capture_works) > 0).length;
 
+  // Admins: captured invoices waiting to be put on an existing record.
+  const session = await getSession();
+  let toAttach = 0;
+  if (session && hasRole(session.roles, "admin")) {
+    try {
+      toAttach = (await pendingInvoiceAttachments(supabase as unknown as Parameters<typeof pendingInvoiceAttachments>[0])).length;
+    } catch {
+      toAttach = 0;
+    }
+  }
+
   return (
     <div className="pt-2">
       <h1 className="text-[26px] font-bold tracking-[-0.02em] text-ink-strong">Capture</h1>
@@ -78,6 +89,16 @@ export default async function Home() {
           </Link>
         ))}
       </div>
+
+      {toAttach > 0 ? (
+        <Link
+          href="/invoices/attach"
+          className="tap mt-3 flex items-center justify-between rounded-2xl border border-line bg-cell px-5 py-3 text-[14px] font-semibold text-ink-strong active:bg-control/50"
+        >
+          Invoices to attach
+          <span className="rounded-full bg-oranje px-2 py-0.5 text-[11px] font-semibold text-white">{toAttach}</span>
+        </Link>
+      ) : null}
 
       <PasskeyManager />
     </div>

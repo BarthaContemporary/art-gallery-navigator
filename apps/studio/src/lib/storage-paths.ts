@@ -71,23 +71,48 @@ export const SWEPT_BUCKETS = ["piece-originals", "piece-derivatives", "piece-doc
 export type SweptBucket = (typeof SWEPT_BUCKETS)[number];
 
 /**
- * A key queued in storage_removals, when it is one plain file in the shape
- * its bucket's writers use (under a UUID folder, checked with the column's
- * own helper); else null, and the sweep leaves the object alone. The queue
- * is filled from rows signed-in users could write, so this runs before any
- * service-role remove.
+ * A key the sweep may remove: one file in a folder of the shape its bucket's
+ * writers use (`folder`, anchored), with any file name that cannot climb out
+ * of that folder. Looser than safeStoragePath in the name only, because the
+ * files to remove include ones imported before the strict shapes, with
+ * spaces and other characters in their names ("<piece>/Invoice 2019.pdf",
+ * which the document download route serves too). Refusing those would leave
+ * them in storage for ever: the sweep forgets a refused key and the next
+ * orphan scan queues it again.
+ */
+function removableFile(path: unknown, folder: RegExp): string | null {
+  if (typeof path !== "string" || !path || path.length > 1024) return null;
+  if (path.startsWith("/") || path.includes("\\") || /[\u0000-\u001f\u007f]/.test(path)) return null;
+  if (/%2e|%2f|%5c/i.test(path)) return null;
+  if (!path.split("/").every((s) => s !== "" && s !== "." && s !== "..")) return null;
+  return folder.test(path) ? path : null;
+}
+
+const UUID_FOLDER_FILE = `${UUID_PATTERN}/[^/]+`;
+
+/**
+ * A key queued in storage_removals, when it is one file in the folder shape
+ * its bucket's writers use (under a UUID folder; for documents also a
+ * shipment's folder, the Documents registry and the connection test's
+ * `_diagnostics/` probes); else null, and the sweep leaves the object alone.
+ * The queue is filled from rows signed-in users could write, so this runs
+ * before any service-role remove.
  */
 export function queuedRemovalPath(bucket: string, path: unknown): string | null {
-  const owner = typeof path === "string" ? (path.split("/")[0] ?? "") : "";
   switch (bucket) {
     case "piece-originals":
-      return pieceOriginalPath(path, owner);
+      return removableFile(path, new RegExp(`^${UUID_FOLDER_FILE}\\.[A-Za-z0-9]+$`));
     case "piece-derivatives":
-      return pieceDisplayPath(path, owner);
+      return removableFile(path, new RegExp(`^${UUID_FOLDER_FILE}\\.jpg$`));
     case "maker-portraits":
-      return makerPortraitPath(path, owner);
+      return removableFile(path, new RegExp(`^${UUID_FOLDER_FILE}$`));
     case "piece-documents":
-      return documentFilePath(path);
+      return removableFile(
+        path,
+        new RegExp(
+          `^(?:(?:${UUID_PATTERN}|shipments/${UUID_PATTERN}|documents)/[^/]+\\.[A-Za-z0-9]+|_diagnostics/conn-${UUID_PATTERN}\\.bin)$`,
+        ),
+      );
     default:
       return null;
   }

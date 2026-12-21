@@ -90,9 +90,11 @@ a Next.js 15 studio app + public website on a self-hosted Supabase backend.
 - Every API route and server action checks the session AND the role it needs
   before it touches the service client; a page having checked is not enough.
 - Capture writes purchase figures and purchase-invoice documents with the
-  service role only for an admin caller or on a record the same push
-  inserted (`apps/capture/src/lib/push.ts`, point 5): ids read from capture
-  rows or a request are staff-writable and never name the record to fill.
+  service role only on a record the same push inserted, whoever pushes
+  (`apps/capture/src/lib/push.ts`, point 5): ids read from capture rows or a
+  request are staff-writable and never name the record to fill. Anything
+  else waits under "Invoices to attach" (`pendingInvoiceAttachments`) for an
+  admin to confirm, or is attached by an admin's own link save.
 - A storage path read from a database row is never handed to a service-role
   storage call unchecked: use `safeStoragePath` (`@jvb/db/storage-path`) or the
   per-column helpers in `apps/studio/src/lib/storage-paths.ts`. Migration 0090's

@@ -21,7 +21,9 @@ const ids = (v: unknown): string[] =>
  * record has none. A staff save only links: staff may not add purchase
  * invoices or figures to a stock record (no policy on piece_financials or
  * invoice documents), and the ids come from the request, so the service
- * role must not do it for them. The answer's `forAdmin` counts those.
+ * role must not do it for them. The answer's `forAdmin` counts those; each
+ * waits for an admin under Invoices to attach (lib/push.ts
+ * pendingInvoiceAttachments).
  * Removing a link leaves a document or figures already attached in place.
  */
 export async function POST(req: Request, { params }: { params: Promise<{ id: string }> }) {

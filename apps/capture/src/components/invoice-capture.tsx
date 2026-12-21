@@ -231,8 +231,8 @@ export function InvoiceCapture({
         ) : null}
         {saved.forAdmin ? (
           <p className="mt-1 text-[12.5px] text-ink-muted">
-            Only an admin can put a purchase invoice and its figures on an existing inventory item: ask one to add it
-            to {saved.forAdmin === 1 ? "that item" : `those ${saved.forAdmin} items`} in the studio.
+            Only an admin can put a purchase invoice and its figures on an existing inventory item. It now waits
+            for one under Invoices to attach in Quick Capture.
           </p>
         ) : null}
         <div className="mt-6 flex flex-col gap-2">

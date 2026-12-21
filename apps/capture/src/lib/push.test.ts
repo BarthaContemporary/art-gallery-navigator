@@ -8,6 +8,8 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import {
   attachInvoiceToPiece,
+  attachPendingInvoice,
+  pendingInvoiceAttachments,
   foldName,
   isEmptyWork,
   LEASE_MINUTES,
@@ -276,11 +278,12 @@ function seed(
   return { batchId, workIds: ids };
 }
 
-function run(db: FakeDb, batchId: string, now?: Date, callerIsAdmin = true) {
+function run(db: FakeDb, batchId: string, now?: Date) {
   // @ts-ignore - the stand-in has only the methods push.ts calls
-  return pushBatch({ rls: db, db, batchId, userId: "u1", callerIsAdmin, now });
+  return pushBatch({ rls: db, db, batchId, userId: "u1", now });
 }
-const runAsStaff = (db: FakeDb, batchId: string, now?: Date) => run(db, batchId, now, false);
+// Admin and staff pushes follow the same rule now (push.ts point 5).
+const runAsStaff = run;
 
 test("helpers", () => {
   // 23:30 UTC on 14 July is 00:30 on 15 July in London.
@@ -659,7 +662,7 @@ test("several invoices on one work are all attached, with no figures guessed", a
   assert.equal(fin.purchase_date, "2026-07-15", "the batch's London day");
 });
 
-test("an invoice that fails once still gives its own purchase date when pushed again", async () => {
+test("an invoice that fails once waits for an admin, who attaches it with its own date", async () => {
   const db = new FakeDb();
   const { batchId, workIds } = seed(db, [{ fields: { title: "Box" }, photos: [{}] }]);
   const inv = seedInvoice(db, { invoice_date: "2026-07-01" });
@@ -672,22 +675,34 @@ test("an invoice that fails once still gives its own purchase date when pushed a
   const fin = db.rows("piece_financials")[0]!;
   assert.equal(fin.purchase_date, null, "no batch-day stand-in while the invoice is missing");
 
+  // The retry carries on with a record it did not insert: no figures, the
+  // invoice waits for an admin.
   const retry = await run(db, batchId);
-  assert.ok(retry.found && !retry.results[0]!.incomplete);
+  assert.ok(retry.found && !retry.results[0]!.incomplete && retry.results[0]!.adminToFinish);
+  assert.equal(fin.purchase_date, null);
+  const piece = db.rows("pieces")[0]!.id as string;
+  // @ts-ignore - the stand-in
+  assert.deepEqual(await pendingInvoiceAttachments(db), [{ invoiceId: inv.id, pieceId: piece, workId: workIds[0], pageId: page.id }]);
+
+  // @ts-ignore - the stand-in
+  assert.equal(await attachPendingInvoice(db, { invoiceId: inv.id, pieceId: piece }), "attached");
   assert.equal(fin.purchase_date, "2026-07-01", "the invoice date, not the batch day");
   assert.equal(fin.purchase_cost, 1250);
   assert.ok(fin.purchase_invoice_document_id);
   assert.equal(db.rows("piece_documents").length, 1);
+  // @ts-ignore - the stand-in
+  assert.deepEqual(await pendingInvoiceAttachments(db), [], "attached, so no longer waiting");
 });
 
-test("a photo that fails keeps the batch day off until the work is complete", async () => {
+test("the batch day goes on the fresh record even when a photo failed, and a retry leaves it", async () => {
   const db = new FakeDb();
   const { batchId } = seed(db, [{ fields: { title: "Box" }, photos: [{}] }]);
   db.failDownloadOnce.add(`captures/${db.rows("capture_photos")[0]!.storage_path}`);
   await run(db, batchId);
   const fin = db.rows("piece_financials")[0]!;
-  assert.equal(fin.purchase_date, null);
-  await run(db, batchId);
+  assert.equal(fin.purchase_date, "2026-07-15");
+  const retry = await run(db, batchId);
+  assert.ok(retry.found && !retry.results[0]!.incomplete && !retry.results[0]!.adminToFinish);
   assert.equal(fin.purchase_date, "2026-07-15");
 });
 
@@ -773,7 +788,7 @@ for (const forged of ["work id", "pushed_piece_id"] as const) {
     assert.equal(db.rows("capture_works")[0]!.status, "pushed");
   });
 
-  test(`an admin's push on a record named by the ${forged} fills the empty figures`, async () => {
+  test(`an admin's push on a record named by the ${forged} writes no figures either; the admin confirms it`, async () => {
     const db = new FakeDb();
     const target = seedExisting(db);
     const { batchId } = seed(db, [{ fields: { title: "Box" } }]);
@@ -782,9 +797,18 @@ for (const forged of ["work id", "pushed_piece_id"] as const) {
     else work.pushed_piece_id = target;
     const inv = seedInvoice(db, { total: 50, currency: "GBP" });
     db.rows("capture_invoice_links").push({ invoice_id: inv.id, work_id: work.id, piece_id: null });
+    // The admin's push trusts the staff-written ids no more than a staff push.
     const out = await run(db, batchId);
-    assert.ok(out.found && !out.results[0]!.adminToFinish);
+    assert.ok(out.found && out.results[0]!.adminToFinish);
     const fin = db.rows("piece_financials").find((f) => f.piece_id === target)!;
+    assert.equal(fin.purchase_cost, null);
+    assert.equal(db.rows("piece_documents").length, 0);
+    // Listed for an admin, beside the record it names, and attached only on confirmation.
+    // @ts-ignore - the stand-in
+    const pending = await pendingInvoiceAttachments(db);
+    assert.deepEqual(pending.map((p: { pieceId: string }) => p.pieceId), [target]);
+    // @ts-ignore - the stand-in
+    assert.equal(await attachPendingInvoice(db, { invoiceId: inv.id, pieceId: target }), "attached");
     assert.equal(fin.purchase_cost, 50);
   });
 }
@@ -845,4 +869,55 @@ test("a staff retry after the invoice failed leaves the invoice for an admin", a
   assert.ok(retry.found && !retry.results[0]!.incomplete && retry.results[0]!.adminToFinish);
   assert.equal(db.rows("piece_documents").length, 0);
   assert.equal(db.rows("capture_works")[0]!.status, "pushed");
+});
+
+// ---------------------------------------------------------------------------
+// Invoices to attach (pendingInvoiceAttachments / attachPendingInvoice)
+// ---------------------------------------------------------------------------
+
+test("a staff link to an existing record waits for an admin; a pair not waiting is refused", async () => {
+  const db = new FakeDb();
+  const target = seedExisting(db);
+  const other = seedExisting(db);
+  const inv = seedInvoice(db, { total: 900, currency: "EUR", invoice_date: "2026-06-30" });
+  db.rows("capture_invoice_links").push({ invoice_id: inv.id, work_id: null, piece_id: target });
+
+  // @ts-ignore - the stand-in
+  const pending = await pendingInvoiceAttachments(db);
+  assert.deepEqual(pending, [{ invoiceId: inv.id, pieceId: target, workId: null, pageId: inv.page }]);
+
+  // A record the invoice is not waiting for (one taken from a request) gets nothing.
+  // @ts-ignore - the stand-in
+  assert.equal(await attachPendingInvoice(db, { invoiceId: inv.id, pieceId: other }), "not pending");
+  assert.equal(db.rows("piece_documents").length, 0);
+
+  // @ts-ignore - the stand-in
+  assert.equal(await attachPendingInvoice(db, { invoiceId: inv.id, pieceId: target }), "attached");
+  const fin = db.rows("piece_financials").find((f) => f.piece_id === target)!;
+  assert.equal(fin.purchase_cost, 900);
+  assert.equal(fin.purchase_currency, "EUR");
+  assert.equal(fin.purchase_date, "2026-06-30");
+  // Once attached it is no longer waiting, and attaching again is refused.
+  // @ts-ignore - the stand-in
+  assert.deepEqual(await pendingInvoiceAttachments(db), []);
+  // @ts-ignore - the stand-in
+  assert.equal(await attachPendingInvoice(db, { invoiceId: inv.id, pieceId: target }), "not pending");
+  assert.equal(db.rows("piece_documents").length, 1);
+});
+
+test("waiting pairs leave out draft works, records that are gone and invoices with no page", async () => {
+  const db = new FakeDb();
+  const { workIds } = seed(db, [{ fields: { title: "Draft" } }]);
+  const inv = seedInvoice(db, {});
+  db.rows("capture_invoice_links").push(
+    // A draft work: its own push attaches the invoice.
+    { invoice_id: inv.id, work_id: workIds[0], piece_id: null },
+    // A record id with no record behind it.
+    { invoice_id: inv.id, work_id: null, piece_id: randomUUID() },
+  );
+  const bare = randomUUID();
+  db.rows("capture_invoices").push({ id: bare, vendor: "No pages", invoice_date: null, total: 5, currency: "GBP" });
+  db.rows("capture_invoice_links").push({ invoice_id: bare, work_id: null, piece_id: seedExisting(db) });
+  // @ts-ignore - the stand-in
+  assert.deepEqual(await pendingInvoiceAttachments(db), []);
 });

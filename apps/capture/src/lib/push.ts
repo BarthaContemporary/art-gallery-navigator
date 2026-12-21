@@ -25,20 +25,20 @@ import type { createServiceClient } from "@jvb/db/server";
  *    that piece_images row exists; the invoice page goes to
  *    `<piece>/<page id>.<ext>` and is skipped when that document exists.
  * 4. A work is marked pushed only when every photo and the invoice made it;
- *    the batch-day purchase date goes on only then, so an invoice that
- *    attaches on a later push still gives its own date. Otherwise the work
- *    stays a draft, with its stock record, and the lease is released so
- *    pushing again finishes it.
- * 5. The purchase figures are written with the service role, because staff
- *    have no policy on piece_financials or purchase-invoice documents. A
- *    staff push therefore writes them only on a record this same run
- *    inserted. Every other way of arriving at a record (pushed_piece_id, a
- *    record found under the work's id, an insert refused by the primary key)
- *    rests on capture rows staff can write, and could name any record in
- *    either register. On such a record a staff push still adds the photos
- *    (staff may add images anyway) and finishes the work, and leaves the
- *    invoice and figures for an admin (`adminToFinish`). An admin's push
- *    attaches and prefills on every run, as before.
+ *    otherwise the work stays a draft, with its stock record, and the lease
+ *    is released so pushing again finishes it.
+ * 5. The purchase figures (the linked invoice as a purchase-invoice
+ *    document, the purchase date and cost, the batch-day date) are written
+ *    with the service role, because staff have no policy on piece_financials
+ *    or purchase-invoice documents, and only on a record this same run
+ *    inserted, whoever pushes. Every other way of arriving at a record
+ *    (pushed_piece_id, a record found under the work's id, an insert refused
+ *    by the primary key) rests on capture rows staff can write, and could
+ *    name any record in either register, also for an admin who pushes a
+ *    batch a staff member prepared. On such a record the push still adds
+ *    the photos (staff may add images anyway) and finishes the work; a
+ *    linked invoice not yet on the record waits for an admin to confirm it
+ *    under Invoices to attach (pendingInvoiceAttachments, `adminToFinish`).
  *
  * Needs no database object beyond those of migration 0030 and 0056.
  */
@@ -113,9 +113,9 @@ export type WorkResult = {
   /** Another push is adding this work right now. */
   busy?: boolean;
   /**
-   * Finished by a staff push on a record an earlier run created: a linked
-   * invoice that is not on the record yet, and the purchase figures, are
-   * left for an admin to add in the studio.
+   * Finished on a record this run did not insert (point 5 at the top): a
+   * linked invoice that is not on the record yet waits for an admin under
+   * Invoices to attach.
    */
   adminToFinish?: boolean;
   /** No photos and no text: nothing was added (status 'skipped'). */
@@ -431,6 +431,135 @@ async function invoicesLeft(db: Db, workId: string, pieceId: string): Promise<bo
 }
 
 // ---------------------------------------------------------------------------
+// Invoices waiting for an admin (Invoices to attach)
+// ---------------------------------------------------------------------------
+
+/** One captured invoice for one stock record that does not carry it yet. */
+export type PendingAttachment = {
+  invoiceId: string;
+  pieceId: string;
+  /** The captured work the link came through; null for a record linked on the invoice screen. */
+  workId: string | null;
+  /** The invoice's first page, which becomes the purchase-invoice document. */
+  pageId: string;
+};
+
+const IN_CHUNK = 100;
+
+async function inChunks<T>(ids: string[], read: (chunk: string[]) => PromiseLike<{ data: unknown; error: unknown }>): Promise<T[] | null> {
+  const out: T[] = [];
+  for (let i = 0; i < ids.length; i += IN_CHUNK) {
+    const { data, error } = await read(ids.slice(i, i + IN_CHUNK));
+    if (error) return null;
+    out.push(...((data ?? []) as T[]));
+  }
+  return out;
+}
+
+/**
+ * The captured invoices an admin may put on a stock record that does not
+ * carry them yet: one linked to an existing record on the invoice screen by
+ * a staff member (the link route attaches only for an admin), and one
+ * linked to a captured work whose push carried on with a record it had not
+ * inserted (point 5 at the top). The record each names comes from capture
+ * rows staff can write, so nothing here attaches anything: an admin sees
+ * the invoice and the record and confirms (attachPendingInvoice). A pair
+ * drops out once the record has a document at `<piece>/<first page id>.*`,
+ * when the record is gone, or when the link is dismissed. Invoices with no
+ * page are left out (there is nothing to attach). Throws when it cannot be
+ * read.
+ */
+export async function pendingInvoiceAttachments(db: Db): Promise<PendingAttachment[]> {
+  const fail = () => {
+    throw new Error("Could not read the invoices waiting for an admin");
+  };
+  const { data: linkRows, error } = await db
+    .from("capture_invoice_links")
+    .select("invoice_id, work_id, piece_id")
+    .limit(5000);
+  if (error) fail();
+  const links = (linkRows ?? []) as { invoice_id: string; work_id: string | null; piece_id: string | null }[];
+
+  const workIds = [...new Set(links.map((l) => l.work_id).filter((v): v is string => Boolean(v)))];
+  const works =
+    (await inChunks<{ id: string; status: string; pushed_piece_id: string | null }>(workIds, (chunk) =>
+      db.from("capture_works").select("id, status, pushed_piece_id").in("id", chunk),
+    )) ?? fail();
+  const pushedTo = new Map(
+    (works ?? []).filter((w) => w.status === "pushed" && w.pushed_piece_id).map((w) => [w.id, w.pushed_piece_id as string]),
+  );
+
+  const pairs = new Map<string, { invoiceId: string; pieceId: string; workId: string | null }>();
+  for (const l of links) {
+    const pieceId = l.piece_id ?? (l.work_id ? pushedTo.get(l.work_id) : undefined);
+    if (!pieceId) continue;
+    const key = `${l.invoice_id}|${pieceId}`;
+    if (!pairs.has(key)) pairs.set(key, { invoiceId: l.invoice_id, pieceId, workId: l.piece_id ? null : l.work_id });
+  }
+  if (pairs.size === 0) return [];
+
+  const invoiceIds = [...new Set([...pairs.values()].map((p) => p.invoiceId))];
+  const pages =
+    (await inChunks<{ id: string; invoice_id: string; page_no: number | null }>(invoiceIds, (chunk) =>
+      db.from("capture_invoice_pages").select("id, invoice_id, page_no").in("invoice_id", chunk),
+    )) ?? fail();
+  const firstPage = new Map<string, { id: string; no: number }>();
+  for (const pg of pages ?? []) {
+    const no = pg.page_no ?? 0;
+    const cur = firstPage.get(pg.invoice_id);
+    if (!cur || no < cur.no) firstPage.set(pg.invoice_id, { id: pg.id, no });
+  }
+
+  const pieceIds = [...new Set([...pairs.values()].map((p) => p.pieceId))];
+  const refs =
+    (await inChunks<{ id: string }>(pieceIds, (chunk) => db.from("piece_ref").select("id").in("id", chunk))) ?? fail();
+  const exists = new Set((refs ?? []).map((r) => r.id));
+  const docs =
+    (await inChunks<{ piece_id: string; storage_path: string | null }>(pieceIds, (chunk) =>
+      db.from("piece_documents").select("piece_id, storage_path").in("piece_id", chunk),
+    )) ?? fail();
+  const docPaths = new Set((docs ?? []).map((d) => d.storage_path ?? ""));
+  const attached = (pieceId: string, pageId: string) =>
+    [...docPaths].some((p) => p.startsWith(`${pieceId}/${pageId}.`));
+
+  const out: PendingAttachment[] = [];
+  for (const p of pairs.values()) {
+    const page = firstPage.get(p.invoiceId);
+    if (!page || !exists.has(p.pieceId) || attached(p.pieceId, page.id)) continue;
+    out.push({ ...p, pageId: page.id });
+  }
+  return out;
+}
+
+/**
+ * Put a waiting invoice on its record, as the admin confirmed it: the pair
+ * must still be one pendingInvoiceAttachments lists (never a record taken
+ * from the request alone). The first page becomes the purchase-invoice
+ * document, and the purchase date and cost go on where the record has none,
+ * the cost only when the invoice covers this one item. For an admin caller
+ * only (the route checks the role).
+ */
+export async function attachPendingInvoice(
+  db: Db,
+  pair: { invoiceId: string; pieceId: string },
+): Promise<"attached" | "not pending" | "failed"> {
+  const pending = await pendingInvoiceAttachments(db);
+  if (!pending.some((p) => p.invoiceId === pair.invoiceId && p.pieceId === pair.pieceId)) return "not pending";
+  const { data: invoice, error } = await db
+    .from("capture_invoices")
+    .select("id, vendor, invoice_date, total, currency")
+    .eq("id", pair.invoiceId)
+    .maybeSingle();
+  if (error || !invoice) return "failed";
+  const items = await invoiceItemCount(db, pair.invoiceId);
+  const ok = await attachInvoiceToPiece(db, invoice as Invoice, pair.pieceId, {
+    prefill: true,
+    setCost: items !== null && items <= 1,
+  });
+  return ok ? "attached" : "failed";
+}
+
+// ---------------------------------------------------------------------------
 // Capture work → stock record
 // ---------------------------------------------------------------------------
 
@@ -491,8 +620,6 @@ async function findPiece(db: Db, id: string): Promise<Piece | null> {
 type Ctx = {
   db: Db;
   userId: string;
-  /** An admin's push may write figures on any record it arrives at (point 5 above). */
-  callerIsAdmin: boolean;
   batch: Batch;
   purchaseDate: string;
   now: Date;
@@ -644,7 +771,8 @@ async function pushWork(ctx: Ctx, work: Work): Promise<WorkResult> {
       stockNumber = made.piece.stock_number ?? undefined;
       fresh = made.fresh;
     }
-    const mayFill = ctx.callerIsAdmin || fresh;
+    // Point 5 at the top: figures only on the record this run inserted.
+    const mayFill = fresh;
     if (pieceId !== lease.pushed_piece_id) {
       const { error } = await db.from("capture_works").update({ pushed_piece_id: pieceId }).eq("id", work.id);
       // Safe to let go: the next push finds the record by the work's id.
@@ -655,13 +783,11 @@ async function pushWork(ctx: Ctx, work: Work): Promise<WorkResult> {
     const invoiceOk = mayFill ? await attachWorkInvoices(db, work.id, pieceId) : true;
     const adminToFinish = !mayFill && (await invoicesLeft(db, work.id, pieceId));
 
-    // A purchase date even without an invoice: the batch's day. Written last,
-    // only when nothing else is left: an invoice that failed this time (or
-    // is linked before the next push) fills its own date then, which it
-    // could not do over this fallback. A staff push writes it on its fresh
-    // record even when a photo failed, since the push that finishes the
-    // photos may not write figures.
-    if (mayFill && invoiceOk && (photosFailed === 0 || !ctx.callerIsAdmin)) {
+    // A purchase date even without an invoice: the batch's day, after the
+    // invoice (which fills its own date first) and only on the fresh record,
+    // even when a photo failed: the push that finishes the photos continues
+    // on a record it did not insert, and writes no figures.
+    if (mayFill && invoiceOk) {
       const { error: dErr } = await db
         .from("piece_financials")
         .update({ purchase_date: ctx.purchaseDate })
@@ -701,19 +827,17 @@ async function pushWork(ctx: Ctx, work: Work): Promise<WorkResult> {
  * Promote a capture batch's draft works into stock records, each flagged
  * `needs_completion`. Reads go through `rls` (the signed-in admin or staff
  * user); writes through `db` (the service role), because staff have no
- * policy on piece_financials and the copies cross buckets. `callerIsAdmin`
- * says whether the figures may go on a record this run did not insert
- * (point 5 at the top).
+ * policy on piece_financials and the copies cross buckets. Figures go only
+ * on a record the run inserts (point 5 at the top).
  */
 export async function pushBatch(opts: {
   rls: Db;
   db: Db;
   batchId: string;
   userId: string;
-  callerIsAdmin: boolean;
   now?: Date;
 }): Promise<PushOutcome> {
-  const { rls, db, batchId, userId, callerIsAdmin } = opts;
+  const { rls, db, batchId, userId } = opts;
   const now = opts.now ?? new Date();
 
   const { data: batch } = await rls
@@ -734,7 +858,6 @@ export async function pushBatch(opts: {
   const ctx: Ctx = {
     db,
     userId,
-    callerIsAdmin,
     batch: batch as Batch,
     purchaseDate: londonDay((batch as Batch).captured_at),
     now,
