@@ -86,6 +86,9 @@ export default async function AttachInvoicesPage() {
         invoiceId: p.invoiceId,
         pieceId: p.pieceId,
         pageId: p.pageId,
+        // What the document will be labelled with, which Attach checks is unchanged.
+        vendor: inv?.vendor ?? null,
+        invoiceDate: inv?.invoice_date ?? null,
         invoice:
           [inv?.vendor || inv?.reference || "Invoice", inv?.invoice_date, inv?.total != null ? `${inv?.currency ?? ""} ${inv?.total}`.trim() : null]
             .filter(Boolean)

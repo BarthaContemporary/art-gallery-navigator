@@ -15,7 +15,7 @@ const id = (v: unknown): string | null => (typeof v === "string" && ID.test(v) ?
  * Invoices to attach (lib/push.ts pendingInvoiceAttachments): an admin
  * confirms one captured invoice for one stock record, or dismisses it.
  *
- *   { action: "attach", invoiceId, pieceId, pageId }
+ *   { action: "attach", invoiceId, pieceId, pageId, vendor, invoiceDate }
  *       the first page the admin was shown goes on the record as a
  *       purchase-invoice document; no figures (the admin enters those in
  *       the studio)
@@ -38,6 +38,8 @@ export async function POST(req: Request) {
     invoiceId?: unknown;
     pieceId?: unknown;
     pageId?: unknown;
+    vendor?: unknown;
+    invoiceDate?: unknown;
   };
   const invoiceId = id(body.invoiceId);
   const pieceId = id(body.pieceId);
@@ -48,7 +50,14 @@ export async function POST(req: Request) {
     if (!pageId) return NextResponse.json({ error: "Reload the page and try again." }, { status: 400 });
     let outcome: Awaited<ReturnType<typeof attachPendingInvoice>>;
     try {
-      outcome = await attachPendingInvoice(createServiceClient(), { invoiceId, pieceId, pageId });
+      const text = (v: unknown) => (typeof v === "string" ? v : null);
+      outcome = await attachPendingInvoice(createServiceClient(), {
+        invoiceId,
+        pieceId,
+        pageId,
+        vendor: text(body.vendor),
+        invoiceDate: text(body.invoiceDate),
+      });
     } catch (e) {
       return NextResponse.json({ error: e instanceof Error ? e.message : "Could not attach the invoice" }, { status: 500 });
     }
@@ -57,7 +66,7 @@ export async function POST(req: Request) {
     }
     if (outcome === "changed") {
       return NextResponse.json(
-        { error: "This invoice's pages changed after the page was loaded. Reload the page and check it again." },
+        { error: "This invoice changed after the page was loaded. Reload the page and check it again." },
         { status: 409 },
       );
     }

@@ -299,7 +299,10 @@ export async function attachInvoiceToPiece(
     .from("capture_invoice_pages")
     .select("id, storage_path, squared_path, page_no")
     .eq("invoice_id", invoice.id)
-    .order("page_no");
+    // The same first page pendingInvoiceAttachments shows: lowest page
+    // number, then lowest id.
+    .order("page_no")
+    .order("id");
   if (pErr) return false;
   const list = (pages ?? []) as { id: string; storage_path: string; squared_path: string | null }[];
 
@@ -342,6 +345,24 @@ export async function attachInvoiceToPiece(
         .single();
       if (dErr || !doc) return false;
       documentId = (doc as { id: string }).id;
+      // Two attaches at once (two taps, two tabs) can both have found no
+      // document: keep the first row at this path and drop the others, so
+      // the record carries the invoice once. Both callers keep the same one.
+      const { data: same, error: sErr } = await db
+        .from("piece_documents")
+        .select("id")
+        .eq("piece_id", pieceId)
+        .eq("doc_type", "purchase_invoice")
+        .eq("storage_path", dest)
+        .order("created_at")
+        .order("id");
+      if (sErr) return false;
+      const ids = ((same ?? []) as { id: string }[]).map((r) => r.id);
+      if (ids.length > 1) {
+        const { error: xErr } = await db.from("piece_documents").delete().in("id", ids.slice(1));
+        if (xErr) return false;
+        documentId = ids[0]!;
+      }
     }
   }
 
@@ -563,8 +584,9 @@ async function invoicesLeft(db: Db, workId: string, pieceId: string): Promise<bo
 /**
  * Put a waiting invoice's first page on its record as a purchase-invoice
  * document, as the admin confirmed it. The pair must be one the links make
- * (never a record taken from the request alone), and `pageId` the first
- * page the admin was shown ("changed" otherwise). No figures are written:
+ * (never a record taken from the request alone), and `pageId`, `vendor`
+ * and `invoiceDate` what the admin was shown ("changed" otherwise): the
+ * document is that page, labelled with that vendor and date. No figures are written:
  * the invoice's total, date and currency are staff-entered and can change
  * after the admin looked, so the admin enters the purchase figures in the
  * studio from the document. Confirming a pair already done changes nothing.
@@ -572,7 +594,7 @@ async function invoicesLeft(db: Db, workId: string, pieceId: string): Promise<bo
  */
 export async function attachPendingInvoice(
   db: Db,
-  shown: { invoiceId: string; pieceId: string; pageId: string },
+  shown: { invoiceId: string; pieceId: string; pageId: string; vendor: string | null; invoiceDate: string | null },
 ): Promise<"attached" | "not pending" | "changed" | "failed"> {
   const mine = (await linkedPairs(db)).filter((p) => p.invoiceId === shown.invoiceId && p.pieceId === shown.pieceId);
   const pair = (await pairsToDo(db, mine, true))[0];
@@ -584,7 +606,12 @@ export async function attachPendingInvoice(
     .eq("id", shown.invoiceId)
     .maybeSingle();
   if (error || !invoice) return "failed";
-  const ok = await attachInvoiceToPiece(db, invoice as Invoice, shown.pieceId, { prefill: false, setCost: false });
+  // The document is labelled with the vendor and date: as the admin saw them.
+  const inv = invoice as Invoice;
+  if ((inv.vendor ?? null) !== (shown.vendor ?? null) || (inv.invoice_date ?? null) !== (shown.invoiceDate ?? null)) {
+    return "changed";
+  }
+  const ok = await attachInvoiceToPiece(db, inv, shown.pieceId, { prefill: false, setCost: false });
   return ok ? "attached" : "failed";
 }
 
@@ -802,8 +829,26 @@ async function pushWork(ctx: Ctx, work: Work): Promise<WorkResult> {
       stockNumber = made.piece.stock_number ?? undefined;
       fresh = made.fresh;
     }
-    // Point 5 at the top: figures only on the record this run inserted.
+    // Point 5 at the top: figures only on the record this run inserted, so
+    // they go on first, straight after the insert: a run cut off later (the
+    // photo copies, the time limit) or failing to record the record leaves
+    // a retry that may not write them.
     const mayFill = fresh;
+    let invoiceOk = true;
+    if (mayFill) {
+      invoiceOk = await attachWorkInvoices(db, work.id, pieceId);
+      // A purchase date even without an invoice: the batch's day, after the
+      // invoice (which fills its own date first). Not when the invoice
+      // failed: it is then the admin's to file, with its own date.
+      if (invoiceOk) {
+        const { error: dErr } = await db
+          .from("piece_financials")
+          .update({ purchase_date: ctx.purchaseDate })
+          .eq("piece_id", pieceId)
+          .is("purchase_date", null);
+        if (dErr) throw new Error(`Could not set the purchase date: ${dErr.message}`);
+      }
+    }
     if (pieceId !== lease.pushed_piece_id) {
       const { error } = await db.from("capture_works").update({ pushed_piece_id: pieceId }).eq("id", work.id);
       // Safe to let go: the next push finds the record by the work's id.
@@ -811,7 +856,6 @@ async function pushWork(ctx: Ctx, work: Work): Promise<WorkResult> {
     }
 
     const photosFailed = await copyPhotos(db, work.id, pieceId, photos);
-    const invoiceOk = mayFill ? await attachWorkInvoices(db, work.id, pieceId) : true;
     // On a record this run did not insert, an admin is told what is left;
     // staff only that it existed (the details read what staff may not see).
     let adminToFinish = false;
@@ -822,18 +866,6 @@ async function pushWork(ctx: Ctx, work: Work): Promise<WorkResult> {
       purchaseDateMissing = !(fin as { purchase_date: string | null } | null)?.purchase_date;
     }
 
-    // A purchase date even without an invoice: the batch's day, after the
-    // invoice (which fills its own date first) and only on the fresh record,
-    // even when a photo failed: the push that finishes the photos continues
-    // on a record it did not insert, and writes no figures.
-    if (mayFill && invoiceOk) {
-      const { error: dErr } = await db
-        .from("piece_financials")
-        .update({ purchase_date: ctx.purchaseDate })
-        .eq("piece_id", pieceId)
-        .is("purchase_date", null);
-      if (dErr) throw new Error(`Could not set the purchase date: ${dErr.message}`);
-    }
 
     if (photosFailed > 0 || !invoiceOk) {
       await release(db, work.id);

@@ -9,6 +9,9 @@ export type AttachItem = {
   pieceId: string;
   /** The first page shown, which Attach checks is still the one it files. */
   pageId: string;
+  /** The vendor and date shown, which label the document (checked unchanged too). */
+  vendor: string | null;
+  invoiceDate: string | null;
   /** Vendor or reference, date and total, as one line. */
   invoice: string;
   /** Stock number and title of the record it was linked to. */
@@ -35,6 +38,8 @@ export function AttachInvoiceList({ items }: { items: AttachItem[] }) {
           invoiceId: item.invoiceId,
           pieceId: item.pieceId,
           pageId: item.pageId,
+          vendor: item.vendor,
+          invoiceDate: item.invoiceDate,
         }),
       );
       router.refresh();
