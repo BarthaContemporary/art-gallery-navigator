@@ -37,6 +37,7 @@ type PushResult = {
   busy?: boolean;
   skipped?: boolean;
   adminToFinish?: boolean;
+  purchaseDateMissing?: boolean;
   error?: string;
 };
 
@@ -46,6 +47,7 @@ type Done = {
   busy: number;
   skipped: number;
   forAdmin: string[];
+  noDate: string[];
 };
 
 const isEmpty = (w: ReviewWork) => w.photos.length === 0 && Object.values(w.fields).every((v) => !v.trim());
@@ -122,6 +124,7 @@ export function ReviewBatch({ batchId, initialWorks }: { batchId: string; initia
         busy: list.filter((r) => r.busy).length,
         skipped: list.filter((r) => r.skipped).length,
         forAdmin: list.filter((r) => r.adminToFinish && r.stockNumber).map((r) => r.stockNumber!),
+        noDate: list.filter((r) => r.purchaseDateMissing && r.stockNumber).map((r) => r.stockNumber!),
       });
     } catch (e) {
       // The push may have done part of its work: show the batch as it now is.
@@ -176,6 +179,12 @@ export function ReviewBatch({ batchId, initialWorks }: { batchId: string; initia
           <p className="mt-2 text-[12px] text-ink-muted">
             {done.forAdmin.join(", ")} already existed: the linked purchase invoice waits for an admin under Invoices to
             attach on the home screen.
+          </p>
+        ) : null}
+        {done.noDate.length ? (
+          <p className="mt-2 text-[12px] text-ink-muted">
+            {done.noDate.join(", ")} already existed and {done.noDate.length === 1 ? "has" : "have"} no purchase date: set
+            it in the studio.
           </p>
         ) : null}
         <div className="mt-6 flex flex-col gap-2">

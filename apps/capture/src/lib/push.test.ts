@@ -682,10 +682,10 @@ test("an invoice that fails once waits for an admin, who attaches it with its ow
   assert.equal(fin.purchase_date, null);
   const piece = db.rows("pieces")[0]!.id as string;
   // @ts-ignore - the stand-in
-  assert.deepEqual(await pendingInvoiceAttachments(db), [{ invoiceId: inv.id, pieceId: piece, workId: workIds[0], pageId: page.id }]);
+  assert.deepEqual(await pendingInvoiceAttachments(db), [{ invoiceId: inv.id, pieceId: piece, workId: workIds[0], pageId: page.id, figures: true }]);
 
   // @ts-ignore - the stand-in
-  assert.equal(await attachPendingInvoice(db, { invoiceId: inv.id, pieceId: piece }), "attached");
+  assert.equal(await attachPendingInvoice(db, shownFor(db, inv.id, piece)), "attached");
   assert.equal(fin.purchase_date, "2026-07-01", "the invoice date, not the batch day");
   assert.equal(fin.purchase_cost, 1250);
   assert.ok(fin.purchase_invoice_document_id);
@@ -727,6 +727,23 @@ test("the batch stays open when the remaining count cannot be read", async () =>
 // ---------------------------------------------------------------------------
 // Staff pushes write figures only on the record they insert (push.ts point 5)
 // ---------------------------------------------------------------------------
+
+/** What Invoices to attach shows for a pair, which Attach sends back. */
+function shownFor(db: FakeDb, invoiceId: string, pieceId: string) {
+  const inv = db.rows("capture_invoices").find((i) => i.id === invoiceId)!;
+  inv.updated_at ??= "2026-07-10T10:00:00.000Z";
+  const page = db
+    .rows("capture_invoice_pages")
+    .filter((p) => p.invoice_id === invoiceId)
+    .sort((a, b) => Number(a.page_no) - Number(b.page_no))[0]!;
+  return {
+    invoiceId,
+    pieceId,
+    pageId: page.id as string,
+    invoiceUpdatedAt: inv.updated_at as string,
+    pagePath: (page.squared_path ?? page.storage_path) as string,
+  };
+}
 
 /** An existing stock record with nothing entered yet: a target for a forged capture work. */
 function seedExisting(db: FakeDb): string {
@@ -808,7 +825,7 @@ for (const forged of ["work id", "pushed_piece_id"] as const) {
     const pending = await pendingInvoiceAttachments(db);
     assert.deepEqual(pending.map((p: { pieceId: string }) => p.pieceId), [target]);
     // @ts-ignore - the stand-in
-    assert.equal(await attachPendingInvoice(db, { invoiceId: inv.id, pieceId: target }), "attached");
+    assert.equal(await attachPendingInvoice(db, shownFor(db, inv.id, target)), "attached");
     assert.equal(fin.purchase_cost, 50);
   });
 }
@@ -884,25 +901,26 @@ test("a staff link to an existing record waits for an admin; a pair not waiting 
 
   // @ts-ignore - the stand-in
   const pending = await pendingInvoiceAttachments(db);
-  assert.deepEqual(pending, [{ invoiceId: inv.id, pieceId: target, workId: null, pageId: inv.page }]);
+  assert.deepEqual(pending, [{ invoiceId: inv.id, pieceId: target, workId: null, pageId: inv.page, figures: true }]);
 
   // A record the invoice is not waiting for (one taken from a request) gets nothing.
   // @ts-ignore - the stand-in
-  assert.equal(await attachPendingInvoice(db, { invoiceId: inv.id, pieceId: other }), "not pending");
+  assert.equal(await attachPendingInvoice(db, shownFor(db, inv.id, other)), "not pending");
   assert.equal(db.rows("piece_documents").length, 0);
 
   // @ts-ignore - the stand-in
-  assert.equal(await attachPendingInvoice(db, { invoiceId: inv.id, pieceId: target }), "attached");
+  assert.equal(await attachPendingInvoice(db, shownFor(db, inv.id, target)), "attached");
   const fin = db.rows("piece_financials").find((f) => f.piece_id === target)!;
   assert.equal(fin.purchase_cost, 900);
   assert.equal(fin.purchase_currency, "EUR");
   assert.equal(fin.purchase_date, "2026-06-30");
-  // Once attached it is no longer waiting, and attaching again is refused.
+  // Once attached it is no longer listed; confirming again changes nothing.
   // @ts-ignore - the stand-in
   assert.deepEqual(await pendingInvoiceAttachments(db), []);
   // @ts-ignore - the stand-in
-  assert.equal(await attachPendingInvoice(db, { invoiceId: inv.id, pieceId: target }), "not pending");
+  assert.equal(await attachPendingInvoice(db, shownFor(db, inv.id, target)), "attached");
   assert.equal(db.rows("piece_documents").length, 1);
+  assert.equal(fin.purchase_cost, 900);
 });
 
 test("waiting pairs leave out draft works, records that are gone and invoices with no page", async () => {
@@ -920,4 +938,110 @@ test("waiting pairs leave out draft works, records that are gone and invoices wi
   db.rows("capture_invoice_links").push({ invoice_id: bare, work_id: null, piece_id: seedExisting(db) });
   // @ts-ignore - the stand-in
   assert.deepEqual(await pendingInvoiceAttachments(db), []);
+});
+
+test("an invoice a push before November filed under another name is not listed again", async () => {
+  const db = new FakeDb();
+  const target = seedExisting(db);
+  const inv = seedInvoice(db, { vendor: "Dealer C", invoice_date: "2026-07-10" });
+  db.rows("capture_invoice_links").push({ invoice_id: inv.id, work_id: null, piece_id: target });
+  // What the old push wrote: a random file name, the vendor and date on the document.
+  db.rows("piece_documents").push({
+    id: randomUUID(), piece_id: target, doc_type: "purchase_invoice", storage_path: `${target}/${randomUUID()}.jpg`,
+    issued_by: "Dealer C", issued_date: "2026-07-10",
+  });
+  db.rows("piece_financials").find((f) => f.piece_id === target)!.purchase_invoice_document_id = "old-doc";
+  // @ts-ignore - the stand-in
+  assert.deepEqual(await pendingInvoiceAttachments(db), []);
+});
+
+test("an attach whose figures failed after the copy can be finished", async () => {
+  const db = new FakeDb();
+  const target = seedExisting(db);
+  const inv = seedInvoice(db, {});
+  db.rows("capture_invoice_links").push({ invoice_id: inv.id, work_id: null, piece_id: target });
+  let once = true;
+  db.intercept = (t, op) => (t === "piece_financials" && op === "update" && once ? ((once = false), "fail") : undefined);
+  // @ts-ignore - the stand-in
+  assert.equal(await attachPendingInvoice(db, shownFor(db, inv.id, target)), "failed");
+  db.intercept = null;
+  assert.equal(db.rows("piece_documents").length, 1, "the copy went through");
+  // Still listed (the figures are missing), and the retry finishes it.
+  // @ts-ignore - the stand-in
+  assert.equal((await pendingInvoiceAttachments(db)).length, 1);
+  // @ts-ignore - the stand-in
+  assert.equal(await attachPendingInvoice(db, shownFor(db, inv.id, target)), "attached");
+  const fin = db.rows("piece_financials").find((f) => f.piece_id === target)!;
+  assert.ok(fin.purchase_invoice_document_id);
+  assert.equal(fin.purchase_cost, 1250);
+  assert.equal(db.rows("piece_documents").length, 1);
+});
+
+test("one of several invoices for a work attaches its document only, never the figures", async () => {
+  const db = new FakeDb();
+  const target = seedExisting(db);
+  const { batchId } = seed(db, [{ fields: { title: "Box" } }]);
+  const work = db.rows("capture_works")[0]!;
+  work.pushed_piece_id = target;
+  const dealer = seedInvoice(db, { total: 5000, invoice_date: "2026-07-01", vendor: "Dealer" });
+  const shipping = seedInvoice(db, { total: 200, invoice_date: "2026-07-03", vendor: "Shipper" });
+  db.rows("capture_invoice_links").push(
+    { invoice_id: shipping.id, work_id: work.id, piece_id: null },
+    { invoice_id: dealer.id, work_id: work.id, piece_id: null },
+  );
+  await run(db, batchId);
+  // @ts-ignore - the stand-in
+  const pending = await pendingInvoiceAttachments(db);
+  assert.equal(pending.length, 2);
+  assert.ok(pending.every((p: { figures: boolean }) => !p.figures));
+  // @ts-ignore - the stand-in
+  assert.equal(await attachPendingInvoice(db, shownFor(db, shipping.id, target)), "attached");
+  // @ts-ignore - the stand-in
+  assert.equal(await attachPendingInvoice(db, shownFor(db, dealer.id, target)), "attached");
+  const fin = db.rows("piece_financials").find((f) => f.piece_id === target)!;
+  assert.deepEqual([fin.purchase_cost, fin.purchase_date, fin.purchase_invoice_document_id], [null, null, null]);
+  assert.equal(db.rows("piece_documents").length, 2);
+  // @ts-ignore - the stand-in
+  assert.deepEqual(await pendingInvoiceAttachments(db), [], "documents on, nothing left to do");
+});
+
+test("an invoice or page changed after the admin saw it is refused", async () => {
+  const db = new FakeDb();
+  const target = seedExisting(db);
+  const inv = seedInvoice(db, { total: 1200 });
+  db.rows("capture_invoice_links").push({ invoice_id: inv.id, work_id: null, piece_id: target });
+  const shown = shownFor(db, inv.id, target);
+
+  // The total changed (the update trigger moves updated_at).
+  const row = db.rows("capture_invoices").find((i) => i.id === inv.id)!;
+  row.total = 12000;
+  row.updated_at = "2026-07-11T09:00:00.000Z";
+  // @ts-ignore - the stand-in
+  assert.equal(await attachPendingInvoice(db, shown), "changed");
+  // The page's file swapped.
+  // @ts-ignore - the stand-in
+  const again = shownFor(db, inv.id, target);
+  db.rows("capture_invoice_pages")[0]!.squared_path = `invoices/${inv.id}/${randomUUID()}.jpg`;
+  // @ts-ignore - the stand-in
+  assert.equal(await attachPendingInvoice(db, again), "changed");
+  // A page put in front of the one shown.
+  const front = randomUUID();
+  db.rows("capture_invoice_pages").push({ id: front, invoice_id: inv.id, storage_path: `invoices/${inv.id}/${randomUUID()}.jpg`, squared_path: null, page_no: 0 });
+  // @ts-ignore - the stand-in
+  assert.equal(await attachPendingInvoice(db, { ...again, pagePath: db.rows("capture_invoice_pages")[0]!.squared_path as string }), "changed");
+  assert.equal(db.rows("piece_documents").length, 0);
+  assert.equal(db.rows("piece_financials").find((f) => f.piece_id === target)!.purchase_cost, null);
+});
+
+test("a retry that finds no purchase date on the record says so", async () => {
+  const db = new FakeDb();
+  const { batchId } = seed(db, [{ fields: { title: "Box" }, photos: [{}] }]);
+  // The insert lands but its reply is lost: the batch day never went on.
+  let lost = 1;
+  db.intercept = (t, op) => (t === "pieces" && op === "insert" && lost-- > 0 ? "lost" : undefined);
+  await run(db, batchId);
+  db.intercept = null;
+  const retry = await run(db, batchId);
+  assert.ok(retry.found && !retry.results[0]!.incomplete && retry.results[0]!.purchaseDateMissing);
+  assert.equal(db.rows("piece_financials")[0]!.purchase_date, null);
 });

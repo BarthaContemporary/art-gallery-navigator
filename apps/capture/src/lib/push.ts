@@ -118,6 +118,12 @@ export type WorkResult = {
    * Invoices to attach.
    */
   adminToFinish?: boolean;
+  /**
+   * Finished on a record this run did not insert, which has no purchase
+   * date: the batch day goes only on a record the push inserted, so the
+   * date is for someone to set in the studio.
+   */
+  purchaseDateMissing?: boolean;
   /** No photos and no text: nothing was added (status 'skipped'). */
   skipped?: boolean;
   error?: string;
@@ -399,37 +405,6 @@ async function attachWorkInvoices(db: Db, workId: string, pieceId: string): Prom
   return ok;
 }
 
-/**
- * Whether a linked invoice of this work is not yet on the record: its first
- * page has no document at `<piece>/<page id>.*`. Read only. True when it
- * cannot be told, so the push says what may be missing rather than nothing.
- */
-async function invoicesLeft(db: Db, workId: string, pieceId: string): Promise<boolean> {
-  const { data: links, error } = await db.from("capture_invoice_links").select("invoice_id").eq("work_id", workId);
-  if (error) return true;
-  const ids = [...new Set(((links ?? []) as { invoice_id: string }[]).map((l) => l.invoice_id))];
-  for (const invoiceId of ids) {
-    const { data: pages, error: pErr } = await db
-      .from("capture_invoice_pages")
-      .select("id, page_no")
-      .eq("invoice_id", invoiceId)
-      .order("page_no")
-      .limit(1);
-    if (pErr) return true;
-    const first = ((pages ?? []) as { id: string }[])[0];
-    if (!first) continue;
-    if (!new RegExp(`^${UUID_PATTERN}$`).test(first.id)) return true;
-    const { data: docs, error: dErr } = await db
-      .from("piece_documents")
-      .select("id")
-      .eq("piece_id", pieceId)
-      .like("storage_path", `${pieceId}/${first.id}.%`)
-      .limit(1);
-    if (dErr || !(docs ?? []).length) return true;
-  }
-  return false;
-}
-
 // ---------------------------------------------------------------------------
 // Invoices waiting for an admin (Invoices to attach)
 // ---------------------------------------------------------------------------
@@ -442,16 +417,126 @@ export type PendingAttachment = {
   workId: string | null;
   /** The invoice's first page, which becomes the purchase-invoice document. */
   pageId: string;
+  /**
+   * Whether attaching also fills the purchase invoice, date and cost: only
+   * when it is the one invoice linked to its work (or, for a record linked
+   * directly, to that record), as a push does. With several, the documents
+   * go on and the figures are left to the studio.
+   */
+  figures: boolean;
 };
+
+type Pair = { invoiceId: string; pieceId: string; workId: string | null };
+type LinkRow = { invoice_id: string; work_id: string | null; piece_id: string | null };
 
 const IN_CHUNK = 100;
 
-async function inChunks<T>(ids: string[], read: (chunk: string[]) => PromiseLike<{ data: unknown; error: unknown }>): Promise<T[] | null> {
+async function inChunks<T>(ids: string[], read: (chunk: string[]) => PromiseLike<{ data: unknown; error: unknown }>): Promise<T[]> {
   const out: T[] = [];
   for (let i = 0; i < ids.length; i += IN_CHUNK) {
     const { data, error } = await read(ids.slice(i, i + IN_CHUNK));
-    if (error) return null;
+    if (error) throw new Error("Could not read the invoices waiting for an admin");
     out.push(...((data ?? []) as T[]));
+  }
+  return out;
+}
+
+const pairKey = (p: { invoiceId: string; pieceId: string }) => `${p.invoiceId}|${p.pieceId}`;
+
+/** Every link, and the record each names: directly, or through a pushed work. */
+async function linkedPairs(db: Db): Promise<{ pairs: Pair[]; links: LinkRow[] }> {
+  const { data, error } = await db.from("capture_invoice_links").select("invoice_id, work_id, piece_id").limit(5000);
+  if (error) throw new Error("Could not read the invoices waiting for an admin");
+  const links = (data ?? []) as LinkRow[];
+  const workIds = [...new Set(links.map((l) => l.work_id).filter((v): v is string => Boolean(v)))];
+  const works = await inChunks<{ id: string; status: string; pushed_piece_id: string | null }>(workIds, (chunk) =>
+    db.from("capture_works").select("id, status, pushed_piece_id").in("id", chunk),
+  );
+  const pushedTo = new Map(
+    works.filter((w) => w.status === "pushed" && w.pushed_piece_id).map((w) => [w.id, w.pushed_piece_id as string]),
+  );
+  const pairs = new Map<string, Pair>();
+  for (const l of links) {
+    const pieceId = l.piece_id ?? (l.work_id ? pushedTo.get(l.work_id) : undefined);
+    if (!pieceId) continue;
+    const pair = { invoiceId: l.invoice_id, pieceId, workId: l.piece_id ? null : l.work_id };
+    if (!pairs.has(pairKey(pair))) pairs.set(pairKey(pair), pair);
+  }
+  return { pairs: [...pairs.values()], links };
+}
+
+/**
+ * The pairs among `pairs` that are still to do, with their first page and
+ * whether attaching fills the figures. A pair is done when its record has
+ * the invoice's purchase-invoice document (at `<piece>/<first page id>.*`,
+ * or the one a push before November 2026 filed under another name, with the
+ * invoice's vendor and date) and, when attaching fills the figures, the
+ * record's purchase invoice is set: a document whose figures did not go on
+ * (the fill failed after the copy) stays to do, so the admin can finish it.
+ * Records that are gone and invoices with no page are left out. Throws when
+ * it cannot be read.
+ */
+async function pairsToDo(db: Db, pairs: Pair[], links: LinkRow[], keepDone = false): Promise<PendingAttachment[]> {
+  if (pairs.length === 0) return [];
+  const invoiceIds = [...new Set(pairs.map((p) => p.invoiceId))];
+  const pieceIds = [...new Set(pairs.map((p) => p.pieceId))];
+
+  const [pages, invoices, refs, docs, fins] = await Promise.all([
+    inChunks<{ id: string; invoice_id: string; page_no: number | null }>(invoiceIds, (chunk) =>
+      db.from("capture_invoice_pages").select("id, invoice_id, page_no").in("invoice_id", chunk),
+    ),
+    inChunks<{ id: string; vendor: string | null; invoice_date: string | null }>(invoiceIds, (chunk) =>
+      db.from("capture_invoices").select("id, vendor, invoice_date").in("id", chunk),
+    ),
+    inChunks<{ id: string }>(pieceIds, (chunk) => db.from("piece_ref").select("id").in("id", chunk)),
+    inChunks<{ piece_id: string; storage_path: string | null; doc_type: string | null; issued_by: string | null; issued_date: string | null }>(
+      pieceIds,
+      (chunk) => db.from("piece_documents").select("piece_id, storage_path, doc_type, issued_by, issued_date").in("piece_id", chunk),
+    ),
+    inChunks<{ piece_id: string; purchase_invoice_document_id: string | null }>(pieceIds, (chunk) =>
+      db.from("piece_financials").select("piece_id, purchase_invoice_document_id").in("piece_id", chunk),
+    ),
+  ]);
+
+  const firstPage = new Map<string, { id: string; no: number }>();
+  for (const pg of pages) {
+    const no = pg.page_no ?? 0;
+    const cur = firstPage.get(pg.invoice_id);
+    if (!cur || no < cur.no) firstPage.set(pg.invoice_id, { id: pg.id, no });
+  }
+  const invoiceBy = new Map(invoices.map((i) => [i.id, i]));
+  const exists = new Set(refs.map((r) => r.id));
+  const purchaseInvoiceSet = new Set(fins.filter((f) => f.purchase_invoice_document_id).map((f) => f.piece_id));
+
+  // The invoices behind each work and each directly linked record.
+  const perWork = new Map<string, Set<string>>();
+  const perPiece = new Map<string, Set<string>>();
+  for (const l of links) {
+    if (l.work_id) perWork.set(l.work_id, (perWork.get(l.work_id) ?? new Set()).add(l.invoice_id));
+    if (l.piece_id) perPiece.set(l.piece_id, (perPiece.get(l.piece_id) ?? new Set()).add(l.invoice_id));
+  }
+
+  const out: PendingAttachment[] = [];
+  for (const p of pairs) {
+    const page = firstPage.get(p.invoiceId);
+    if (!page || !exists.has(p.pieceId)) continue;
+    const inv = invoiceBy.get(p.invoiceId);
+    const onRecord = docs.filter((d) => d.piece_id === p.pieceId);
+    const hasDocument = onRecord.some(
+      (d) =>
+        (d.storage_path ?? "").startsWith(`${p.pieceId}/${page.id}.`) ||
+        // A push before November 2026 named the file at random; it wrote
+        // the invoice's vendor and date on the document.
+        (d.doc_type === "purchase_invoice" &&
+          (d.issued_by ?? null) === (inv?.vendor ?? null) &&
+          (d.issued_date ?? null) === (inv?.invoice_date ?? null) &&
+          (inv?.vendor != null || inv?.invoice_date != null)),
+    );
+    const source = p.workId ? perWork.get(p.workId) : perPiece.get(p.pieceId);
+    const figures = (source?.size ?? 0) <= 1;
+    const done = hasDocument && (!figures || purchaseInvoiceSet.has(p.pieceId));
+    if (done && !keepDone) continue;
+    out.push({ ...p, pageId: page.id, figures });
   }
   return out;
 }
@@ -463,97 +548,83 @@ async function inChunks<T>(ids: string[], read: (chunk: string[]) => PromiseLike
  * linked to a captured work whose push carried on with a record it had not
  * inserted (point 5 at the top). The record each names comes from capture
  * rows staff can write, so nothing here attaches anything: an admin sees
- * the invoice and the record and confirms (attachPendingInvoice). A pair
- * drops out once the record has a document at `<piece>/<first page id>.*`,
- * when the record is gone, or when the link is dismissed. Invoices with no
- * page are left out (there is nothing to attach). Throws when it cannot be
- * read.
+ * the invoice and the record and confirms (attachPendingInvoice). Throws
+ * when it cannot be read.
  */
 export async function pendingInvoiceAttachments(db: Db): Promise<PendingAttachment[]> {
-  const fail = () => {
-    throw new Error("Could not read the invoices waiting for an admin");
-  };
-  const { data: linkRows, error } = await db
-    .from("capture_invoice_links")
-    .select("invoice_id, work_id, piece_id")
-    .limit(5000);
-  if (error) fail();
-  const links = (linkRows ?? []) as { invoice_id: string; work_id: string | null; piece_id: string | null }[];
-
-  const workIds = [...new Set(links.map((l) => l.work_id).filter((v): v is string => Boolean(v)))];
-  const works =
-    (await inChunks<{ id: string; status: string; pushed_piece_id: string | null }>(workIds, (chunk) =>
-      db.from("capture_works").select("id, status, pushed_piece_id").in("id", chunk),
-    )) ?? fail();
-  const pushedTo = new Map(
-    (works ?? []).filter((w) => w.status === "pushed" && w.pushed_piece_id).map((w) => [w.id, w.pushed_piece_id as string]),
-  );
-
-  const pairs = new Map<string, { invoiceId: string; pieceId: string; workId: string | null }>();
-  for (const l of links) {
-    const pieceId = l.piece_id ?? (l.work_id ? pushedTo.get(l.work_id) : undefined);
-    if (!pieceId) continue;
-    const key = `${l.invoice_id}|${pieceId}`;
-    if (!pairs.has(key)) pairs.set(key, { invoiceId: l.invoice_id, pieceId, workId: l.piece_id ? null : l.work_id });
-  }
-  if (pairs.size === 0) return [];
-
-  const invoiceIds = [...new Set([...pairs.values()].map((p) => p.invoiceId))];
-  const pages =
-    (await inChunks<{ id: string; invoice_id: string; page_no: number | null }>(invoiceIds, (chunk) =>
-      db.from("capture_invoice_pages").select("id, invoice_id, page_no").in("invoice_id", chunk),
-    )) ?? fail();
-  const firstPage = new Map<string, { id: string; no: number }>();
-  for (const pg of pages ?? []) {
-    const no = pg.page_no ?? 0;
-    const cur = firstPage.get(pg.invoice_id);
-    if (!cur || no < cur.no) firstPage.set(pg.invoice_id, { id: pg.id, no });
-  }
-
-  const pieceIds = [...new Set([...pairs.values()].map((p) => p.pieceId))];
-  const refs =
-    (await inChunks<{ id: string }>(pieceIds, (chunk) => db.from("piece_ref").select("id").in("id", chunk))) ?? fail();
-  const exists = new Set((refs ?? []).map((r) => r.id));
-  const docs =
-    (await inChunks<{ piece_id: string; storage_path: string | null }>(pieceIds, (chunk) =>
-      db.from("piece_documents").select("piece_id, storage_path").in("piece_id", chunk),
-    )) ?? fail();
-  const docPaths = new Set((docs ?? []).map((d) => d.storage_path ?? ""));
-  const attached = (pieceId: string, pageId: string) =>
-    [...docPaths].some((p) => p.startsWith(`${pieceId}/${pageId}.`));
-
-  const out: PendingAttachment[] = [];
-  for (const p of pairs.values()) {
-    const page = firstPage.get(p.invoiceId);
-    if (!page || !exists.has(p.pieceId) || attached(p.pieceId, page.id)) continue;
-    out.push({ ...p, pageId: page.id });
-  }
-  return out;
+  const { pairs, links } = await linkedPairs(db);
+  return pairsToDo(db, pairs, links);
 }
 
 /**
- * Put a waiting invoice on its record, as the admin confirmed it: the pair
- * must still be one pendingInvoiceAttachments lists (never a record taken
- * from the request alone). The first page becomes the purchase-invoice
- * document, and the purchase date and cost go on where the record has none,
- * the cost only when the invoice covers this one item. For an admin caller
- * only (the route checks the role).
+ * Whether a push that carried on with a record it did not insert leaves an
+ * invoice of this work for an admin (the same rule as the list). True when
+ * it cannot be told, so the push says what may be missing.
+ */
+async function invoicesLeft(db: Db, workId: string, pieceId: string): Promise<boolean> {
+  try {
+    const { data, error } = await db.from("capture_invoice_links").select("invoice_id, work_id, piece_id").eq("work_id", workId);
+    if (error) return true;
+    const links = (data ?? []) as LinkRow[];
+    const pairs = [...new Set(links.map((l) => l.invoice_id))].map((invoiceId) => ({ invoiceId, pieceId, workId }));
+    return (await pairsToDo(db, pairs, links)).length > 0;
+  } catch {
+    return true;
+  }
+}
+
+/** What the admin saw on Invoices to attach, which must still hold when Attach runs. */
+export type ShownInvoice = {
+  invoiceId: string;
+  pieceId: string;
+  pageId: string;
+  /** capture_invoices.updated_at as the page read it. */
+  invoiceUpdatedAt: string;
+  /** The first page's file as the page showed it (squared version, else original). */
+  pagePath: string;
+};
+
+/**
+ * Put a waiting invoice on its record, as the admin confirmed it. The pair
+ * must be one the list builds from the links (never a record taken from the
+ * request alone; one already done may be confirmed again, which finishes
+ * figures a failed attach left off), and the invoice and its first page
+ * must be as the admin saw them: staff can edit both, and a total or page
+ * changed after the page was loaded is refused ("changed"). The first page
+ * becomes the purchase-invoice document; with `figures`, the purchase date
+ * and cost go on where the record has none, the cost only when the invoice
+ * covers this one item. For an admin caller only (the route checks the
+ * role).
  */
 export async function attachPendingInvoice(
   db: Db,
-  pair: { invoiceId: string; pieceId: string },
-): Promise<"attached" | "not pending" | "failed"> {
-  const pending = await pendingInvoiceAttachments(db);
-  if (!pending.some((p) => p.invoiceId === pair.invoiceId && p.pieceId === pair.pieceId)) return "not pending";
+  shown: ShownInvoice,
+): Promise<"attached" | "not pending" | "changed" | "failed"> {
+  const { pairs, links } = await linkedPairs(db);
+  const mine = pairs.filter((p) => p.invoiceId === shown.invoiceId && p.pieceId === shown.pieceId);
+  const pair = (await pairsToDo(db, mine, links, true))[0];
+  if (!pair) return "not pending";
+  if (pair.pageId !== shown.pageId) return "changed";
+
   const { data: invoice, error } = await db
     .from("capture_invoices")
-    .select("id, vendor, invoice_date, total, currency")
-    .eq("id", pair.invoiceId)
+    .select("id, vendor, invoice_date, total, currency, updated_at")
+    .eq("id", shown.invoiceId)
     .maybeSingle();
   if (error || !invoice) return "failed";
-  const items = await invoiceItemCount(db, pair.invoiceId);
-  const ok = await attachInvoiceToPiece(db, invoice as Invoice, pair.pieceId, {
-    prefill: true,
+  const { data: page, error: pErr } = await db
+    .from("capture_invoice_pages")
+    .select("id, storage_path, squared_path")
+    .eq("id", shown.pageId)
+    .maybeSingle();
+  if (pErr || !page) return "failed";
+  const pageNow = (page as { squared_path: string | null; storage_path: string }).squared_path ?? (page as { storage_path: string }).storage_path;
+  const updatedAt = (invoice as { updated_at: string | null }).updated_at;
+  if (pageNow !== shown.pagePath || !updatedAt || Date.parse(updatedAt) !== Date.parse(shown.invoiceUpdatedAt)) return "changed";
+
+  const items = await invoiceItemCount(db, shown.invoiceId);
+  const ok = await attachInvoiceToPiece(db, invoice as Invoice, shown.pieceId, {
+    prefill: pair.figures,
     setCost: items !== null && items <= 1,
   });
   return ok ? "attached" : "failed";
@@ -782,6 +853,11 @@ async function pushWork(ctx: Ctx, work: Work): Promise<WorkResult> {
     const photosFailed = await copyPhotos(db, work.id, pieceId, photos);
     const invoiceOk = mayFill ? await attachWorkInvoices(db, work.id, pieceId) : true;
     const adminToFinish = !mayFill && (await invoicesLeft(db, work.id, pieceId));
+    let purchaseDateMissing = false;
+    if (!mayFill) {
+      const { data: fin } = await db.from("piece_financials").select("purchase_date").eq("piece_id", pieceId).maybeSingle();
+      purchaseDateMissing = !(fin as { purchase_date: string | null } | null)?.purchase_date;
+    }
 
     // A purchase date even without an invoice: the batch's day, after the
     // invoice (which fills its own date first) and only on the fresh record,
@@ -812,7 +888,12 @@ async function pushWork(ctx: Ctx, work: Work): Promise<WorkResult> {
       .update({ status: "pushed", pushed_piece_id: pieceId, pushed_at: ctx.now.toISOString() })
       .eq("id", work.id);
     if (mErr) throw new Error(`Could not mark the work as added: ${mErr.message}`);
-    return { workId: work.id, stockNumber, ...(adminToFinish ? { adminToFinish } : {}) };
+    return {
+      workId: work.id,
+      stockNumber,
+      ...(adminToFinish ? { adminToFinish } : {}),
+      ...(purchaseDateMissing ? { purchaseDateMissing } : {}),
+    };
   } catch (e) {
     await release(db, work.id).catch(() => undefined);
     return {
